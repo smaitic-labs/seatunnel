@@ -75,6 +75,11 @@ import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.Mongo
 import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.ENCODE_VALUE_FIELD;
 import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.FULL_DOCUMENT;
 import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.NS_FIELD;
+import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.OP_DELETE;
+import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.OP_INSERT;
+import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.OP_UPDATE;
+import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.SEATUNNEL_FULL_DOCUMENT;
+import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.config.MongodbSourceOptions.SEATUNNEL_OPERATION_IDENTIFIER;
 import static org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.utils.MongodbRecordUtils.extractBsonDocument;
 import static org.apache.seatunnel.shade.com.google.common.base.Preconditions.checkNotNull;
 
@@ -85,6 +90,8 @@ public class MongoDBConnectorDeserializationSchema
 
     private final Map<String, DeserializationRuntimeConverter> tableRowConverters;
 
+    private final Map<String, Integer> tableOpFieldIndices;
+
     public MongoDBConnectorDeserializationSchema(List<CatalogTable> tables) {
         this(tables, new HashMap<>());
     }
@@ -93,6 +100,7 @@ public class MongoDBConnectorDeserializationSchema
             List<CatalogTable> tables, Map<TableId, Struct> tableIdTableChangeMap) {
         super(tableIdTableChangeMap);
         this.tableRowConverters = createConverter(tables);
+        this.tableOpFieldIndices = createOpFieldIndexes(tables);
         this.tables = tables;
     }
 
@@ -100,6 +108,11 @@ public class MongoDBConnectorDeserializationSchema
     public void deserialize(@Nonnull SourceRecord record, Collector<SeaTunnelRow> out)
             throws Exception {
         super.deserialize(record, out);
+
+        // 1. Gracefully ignore Debezium heartbeat records
+        if (record.topic() != null && record.topic().contains("__mongodb_heartbeats")) {
+            return; // Exit early. Do not collect any row.
+        }
 
         Struct value = (Struct) record.value();
         Schema valueSchema = record.valueSchema();
@@ -134,6 +147,7 @@ public class MongoDBConnectorDeserializationSchema
                 insert.setTableId(tableId);
                 MetadataUtil.setDelay(insert, delay);
                 MetadataUtil.setEventTime(insert, fetchTimestamp);
+                setOperationIdentifier(insert, tableId, OP_INSERT);
                 emit(record, insert, out);
                 break;
             case DELETE:
@@ -142,6 +156,7 @@ public class MongoDBConnectorDeserializationSchema
                 delete.setTableId(tableId);
                 MetadataUtil.setDelay(delete, delay);
                 MetadataUtil.setEventTime(delete, fetchTimestamp);
+                setOperationIdentifier(delete, tableId, OP_DELETE);
                 emit(record, delete, out);
                 break;
             case UPDATE:
@@ -153,6 +168,7 @@ public class MongoDBConnectorDeserializationSchema
                 updateAfter.setTableId(tableId);
                 MetadataUtil.setDelay(updateAfter, delay);
                 MetadataUtil.setEventTime(updateAfter, fetchTimestamp);
+                setOperationIdentifier(updateAfter, tableId, OP_UPDATE);
                 emit(record, updateAfter, out);
                 break;
             case REPLACE:
@@ -161,6 +177,7 @@ public class MongoDBConnectorDeserializationSchema
                 replaceAfter.setTableId(tableId);
                 MetadataUtil.setDelay(replaceAfter, delay);
                 MetadataUtil.setEventTime(replaceAfter, fetchTimestamp);
+                setOperationIdentifier(replaceAfter, tableId, OP_UPDATE);
                 emit(record, replaceAfter, out);
                 break;
             case INVALIDATE:
@@ -180,7 +197,18 @@ public class MongoDBConnectorDeserializationSchema
 
     private @Nonnull OperationType operationTypeFor(@Nonnull SourceRecord record) {
         Struct value = (Struct) record.value();
-        return OperationType.fromString(value.getString("operationType"));
+        String operationType = null;
+        try {
+            operationType = value.getString("operationType");
+            return OperationType.fromString(operationType);
+        } catch (Exception e) {
+            log.error(
+                    "Failed to classify operation type {} from record: {}",
+                    operationType,
+                    record,
+                    e);
+            return OperationType.OTHER;
+        }
     }
 
     // TODO:The dynamic schema will be completed based on this method later.
@@ -208,6 +236,37 @@ public class MongoDBConnectorDeserializationSchema
     @VisibleForTesting
     public String extractTableIdForTest(SourceRecord record) {
         return extractTableId(record);
+    }
+
+    private static Map<String, Integer> createOpFieldIndexes(List<CatalogTable> tables) {
+        Map<String, Integer> opFieldIndexes = new HashMap<>();
+        for (CatalogTable table : tables) {
+            SeaTunnelRowType rowType = table.getSeaTunnelRowType();
+            String[] fieldNames = rowType.getFieldNames();
+            int opIndex = -1;
+            for (int i = 0; i < fieldNames.length; i++) {
+                if (SEATUNNEL_OPERATION_IDENTIFIER.equalsIgnoreCase(fieldNames[i])) {
+                    opIndex = i;
+                    break;
+                }
+            }
+            opFieldIndexes.put(table.getTablePath().toString(), opIndex);
+        }
+        return opFieldIndexes;
+    }
+
+    private Integer getOpFieldIndex(String tableId) {
+        if (tableId == null && tableOpFieldIndices.size() == 1) {
+            return tableOpFieldIndices.values().iterator().next();
+        }
+        return tableOpFieldIndices.get(tableId);
+    }
+
+    private void setOperationIdentifier(SeaTunnelRow row, String tableId, String op) {
+        Integer opIndex = getOpFieldIndex(tableId);
+        if (opIndex != null && opIndex >= 0) {
+            row.setField(opIndex, op);
+        }
     }
 
     // -------------------------------------------------------------------------------------
@@ -435,7 +494,15 @@ public class MongoDBConnectorDeserializationSchema
                 SeaTunnelRow row = new SeaTunnelRow(fieldCount);
                 for (int i = 0; i < fieldCount; i++) {
                     String fieldName = fieldNames[i];
-                    BsonValue fieldValue = document.get(fieldName);
+                    BsonValue fieldValue;
+                    if (SEATUNNEL_FULL_DOCUMENT.equalsIgnoreCase(fieldName)) {
+                        fieldValue =
+                                document.containsKey(fieldName)
+                                        ? document.get(fieldName)
+                                        : document;
+                    } else {
+                        fieldValue = document.get(fieldName);
+                    }
                     Object convertedField = fieldConverters[i].apply(fieldValue);
                     row.setField(i, convertedField);
                 }

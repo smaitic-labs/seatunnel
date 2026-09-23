@@ -17,6 +17,7 @@
 
 package mongodb.sender;
 
+import org.apache.seatunnel.api.source.Collector;
 import org.apache.seatunnel.api.table.catalog.CatalogTable;
 import org.apache.seatunnel.api.table.catalog.PhysicalColumn;
 import org.apache.seatunnel.api.table.catalog.TableIdentifier;
@@ -24,7 +25,9 @@ import org.apache.seatunnel.api.table.catalog.TableSchema;
 import org.apache.seatunnel.api.table.type.BasicType;
 import org.apache.seatunnel.api.table.type.DecimalType;
 import org.apache.seatunnel.api.table.type.LocalTimeType;
+import org.apache.seatunnel.api.table.type.RowKind;
 import org.apache.seatunnel.api.table.type.SeaTunnelDataType;
+import org.apache.seatunnel.api.table.type.SeaTunnelRow;
 import org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.exception.MongodbConnectorException;
 import org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.sender.MongoDBConnectorDeserializationSchema;
 import org.apache.seatunnel.connectors.seatunnel.cdc.mongodb.utils.MongodbRecordUtils;
@@ -49,7 +52,9 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.IntStream;
@@ -266,5 +271,212 @@ public class MongoDBConnectorDeserializationSchemaTest {
                 .filter(Objects::nonNull)
                 .findFirst()
                 .orElseThrow(() -> new RuntimeException("not found field"));
+    }
+
+    @Test
+    public void testDeserializeWithFullDocumentAndOperationIdentifier() throws Exception {
+        TableSchema customSchema =
+                TableSchema.builder()
+                        .column(
+                                PhysicalColumn.of(
+                                        "id", BasicType.STRING_TYPE, 100L, true, null, ""))
+                        .column(
+                                PhysicalColumn.of(
+                                        "name", BasicType.STRING_TYPE, 100L, true, null, ""))
+                        .column(
+                                PhysicalColumn.of(
+                                        "seatunnel_full_document",
+                                        BasicType.STRING_TYPE,
+                                        10000L,
+                                        true,
+                                        null,
+                                        ""))
+                        .column(
+                                PhysicalColumn.of(
+                                        "seatunnel_operation_identifier",
+                                        BasicType.STRING_TYPE,
+                                        10L,
+                                        true,
+                                        null,
+                                        ""))
+                        .build();
+
+        CatalogTable customTable =
+                CatalogTable.of(
+                        TableIdentifier.of("catalog", "inventory", "products"),
+                        customSchema,
+                        Collections.emptyMap(),
+                        Collections.emptyList(),
+                        "comment");
+
+        MongoDBConnectorDeserializationSchema schema =
+                new MongoDBConnectorDeserializationSchema(Collections.singletonList(customTable));
+
+        Map<String, String> partitionMap =
+                MongodbRecordUtils.createPartitionMap("localhost:27017", "inventory", "products");
+
+        // 1. Test INSERT
+        BsonDocument insertFullDoc =
+                new BsonDocument()
+                        .append("id", new BsonString("doc1"))
+                        .append("name", new BsonString("Alice"));
+        BsonDocument insertValueDoc =
+                new BsonDocument()
+                        .append(ID_FIELD, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(OPERATION_TYPE, new BsonString("insert"))
+                        .append(
+                                NS_FIELD,
+                                new BsonDocument(DB_FIELD, new BsonString("inventory"))
+                                        .append(COLL_FIELD, new BsonString("products")))
+                        .append(DOCUMENT_KEY, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(FULL_DOCUMENT, insertFullDoc)
+                        .append(TS_MS_FIELD, new BsonInt64(System.currentTimeMillis()))
+                        .append(
+                                SOURCE_FIELD,
+                                new BsonDocument(SNAPSHOT_FIELD, new BsonString(SNAPSHOT_TRUE))
+                                        .append(TS_MS_FIELD, new BsonInt64(0L)));
+        SourceRecord insertRecord =
+                MongodbRecordUtils.buildSourceRecord(
+                        partitionMap,
+                        createSourceOffsetMap(
+                                new BsonDocument(ID_FIELD, new BsonString("doc1")), false),
+                        "inventory.products",
+                        new BsonDocument(ID_FIELD, new BsonString("doc1")),
+                        insertValueDoc);
+
+        List<SeaTunnelRow> results = new ArrayList<>();
+        Collector<SeaTunnelRow> collector =
+                new Collector<SeaTunnelRow>() {
+                    @Override
+                    public void collect(SeaTunnelRow record) {
+                        results.add(record);
+                    }
+
+                    @Override
+                    public Object getCheckpointLock() {
+                        return new Object();
+                    }
+                };
+
+        schema.deserialize(insertRecord, collector);
+        Assertions.assertEquals(1, results.size());
+        SeaTunnelRow insertRow = results.get(0);
+        Assertions.assertEquals(RowKind.INSERT, insertRow.getRowKind());
+        Assertions.assertEquals("doc1", insertRow.getField(0));
+        Assertions.assertEquals("Alice", insertRow.getField(1));
+        Assertions.assertNotNull(insertRow.getField(2));
+        Assertions.assertTrue(insertRow.getField(2).toString().contains("Alice"));
+        Assertions.assertFalse(
+                insertRow.getField(2).toString().contains("seatunnel_full_document"));
+        Assertions.assertEquals("I", insertRow.getField(3));
+
+        // 2. Test UPDATE
+        results.clear();
+        BsonDocument updateFullDoc =
+                new BsonDocument()
+                        .append("id", new BsonString("doc1"))
+                        .append("name", new BsonString("Bob"));
+        BsonDocument updateValueDoc =
+                new BsonDocument()
+                        .append(ID_FIELD, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(OPERATION_TYPE, new BsonString("update"))
+                        .append(
+                                NS_FIELD,
+                                new BsonDocument(DB_FIELD, new BsonString("inventory"))
+                                        .append(COLL_FIELD, new BsonString("products")))
+                        .append(DOCUMENT_KEY, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(FULL_DOCUMENT, updateFullDoc)
+                        .append(TS_MS_FIELD, new BsonInt64(System.currentTimeMillis()))
+                        .append(
+                                SOURCE_FIELD,
+                                new BsonDocument(SNAPSHOT_FIELD, new BsonString(SNAPSHOT_TRUE))
+                                        .append(TS_MS_FIELD, new BsonInt64(0L)));
+        SourceRecord updateRecord =
+                MongodbRecordUtils.buildSourceRecord(
+                        partitionMap,
+                        createSourceOffsetMap(
+                                new BsonDocument(ID_FIELD, new BsonString("doc1")), false),
+                        "inventory.products",
+                        new BsonDocument(ID_FIELD, new BsonString("doc1")),
+                        updateValueDoc);
+
+        schema.deserialize(updateRecord, collector);
+        Assertions.assertEquals(1, results.size());
+        SeaTunnelRow updateRow = results.get(0);
+        Assertions.assertEquals(RowKind.UPDATE_AFTER, updateRow.getRowKind());
+        Assertions.assertEquals("Bob", updateRow.getField(1));
+        Assertions.assertTrue(updateRow.getField(2).toString().contains("Bob"));
+        Assertions.assertEquals("U", updateRow.getField(3));
+
+        // 3. Test REPLACE
+        results.clear();
+        BsonDocument replaceFullDoc =
+                new BsonDocument()
+                        .append("id", new BsonString("doc1"))
+                        .append("name", new BsonString("Charlie"));
+        BsonDocument replaceValueDoc =
+                new BsonDocument()
+                        .append(ID_FIELD, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(OPERATION_TYPE, new BsonString("replace"))
+                        .append(
+                                NS_FIELD,
+                                new BsonDocument(DB_FIELD, new BsonString("inventory"))
+                                        .append(COLL_FIELD, new BsonString("products")))
+                        .append(DOCUMENT_KEY, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(FULL_DOCUMENT, replaceFullDoc)
+                        .append(TS_MS_FIELD, new BsonInt64(System.currentTimeMillis()))
+                        .append(
+                                SOURCE_FIELD,
+                                new BsonDocument(SNAPSHOT_FIELD, new BsonString(SNAPSHOT_TRUE))
+                                        .append(TS_MS_FIELD, new BsonInt64(0L)));
+        SourceRecord replaceRecord =
+                MongodbRecordUtils.buildSourceRecord(
+                        partitionMap,
+                        createSourceOffsetMap(
+                                new BsonDocument(ID_FIELD, new BsonString("doc1")), false),
+                        "inventory.products",
+                        new BsonDocument(ID_FIELD, new BsonString("doc1")),
+                        replaceValueDoc);
+
+        schema.deserialize(replaceRecord, collector);
+        Assertions.assertEquals(1, results.size());
+        SeaTunnelRow replaceRow = results.get(0);
+        Assertions.assertEquals(RowKind.UPDATE_AFTER, replaceRow.getRowKind());
+        Assertions.assertEquals("Charlie", replaceRow.getField(1));
+        Assertions.assertTrue(replaceRow.getField(2).toString().contains("Charlie"));
+        Assertions.assertEquals("U", replaceRow.getField(3));
+
+        // 4. Test DELETE
+        results.clear();
+        BsonDocument deleteValueDoc =
+                new BsonDocument()
+                        .append(ID_FIELD, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(OPERATION_TYPE, new BsonString("delete"))
+                        .append(
+                                NS_FIELD,
+                                new BsonDocument(DB_FIELD, new BsonString("inventory"))
+                                        .append(COLL_FIELD, new BsonString("products")))
+                        .append(DOCUMENT_KEY, new BsonDocument(ID_FIELD, new BsonString("doc1")))
+                        .append(TS_MS_FIELD, new BsonInt64(System.currentTimeMillis()))
+                        .append(
+                                SOURCE_FIELD,
+                                new BsonDocument(SNAPSHOT_FIELD, new BsonString(SNAPSHOT_TRUE))
+                                        .append(TS_MS_FIELD, new BsonInt64(0L)));
+        SourceRecord deleteRecord =
+                MongodbRecordUtils.buildSourceRecord(
+                        partitionMap,
+                        createSourceOffsetMap(
+                                new BsonDocument(ID_FIELD, new BsonString("doc1")), false),
+                        "inventory.products",
+                        new BsonDocument(ID_FIELD, new BsonString("doc1")),
+                        deleteValueDoc);
+
+        schema.deserialize(deleteRecord, collector);
+        Assertions.assertEquals(1, results.size());
+        SeaTunnelRow deleteRow = results.get(0);
+        Assertions.assertEquals(RowKind.DELETE, deleteRow.getRowKind());
+        Assertions.assertNotNull(deleteRow.getField(2));
+        Assertions.assertTrue(deleteRow.getField(2).toString().contains("doc1"));
+        Assertions.assertEquals("D", deleteRow.getField(3));
     }
 }

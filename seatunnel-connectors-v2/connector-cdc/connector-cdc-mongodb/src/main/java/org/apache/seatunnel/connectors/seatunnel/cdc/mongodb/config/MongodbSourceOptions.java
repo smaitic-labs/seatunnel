@@ -74,6 +74,16 @@ public class MongodbSourceOptions extends SourceOptions {
 
     public static final String FULL_DOCUMENT = "fullDocument";
 
+    public static final String SEATUNNEL_FULL_DOCUMENT = "seatunnel_full_document";
+
+    public static final String SEATUNNEL_OPERATION_IDENTIFIER = "seatunnel_operation_identifier";
+
+    public static final String OP_INSERT = "I";
+
+    public static final String OP_UPDATE = "U";
+
+    public static final String OP_DELETE = "D";
+
     public static final String DB_FIELD = "db";
 
     public static final String COLL_FIELD = "coll";

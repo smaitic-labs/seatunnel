@@ -152,7 +152,7 @@ public class MongoDBConnectorDeserializationSchema
                 break;
             case DELETE:
                 SeaTunnelRow delete = extractRowData(tableRowConverter, documentKey);
-                delete.setRowKind(RowKind.DELETE);
+                delete.setRowKind(RowKind.UPDATE_AFTER);
                 delete.setTableId(tableId);
                 MetadataUtil.setDelay(delete, delay);
                 MetadataUtil.setEventTime(delete, fetchTimestamp);
